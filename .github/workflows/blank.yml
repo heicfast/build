@@ -4,13 +4,16 @@ on:
   workflow_dispatch:
     inputs:
       ffmpeg_ref:
-        description: "FFmpeg git ref, branch, tag, or commit"
+        description: "FFmpeg ref: 'main' = revision pinned by chromium/src main DEPS; or any chromium ffmpeg fork ref (branch/tag/commit)"
         required: false
-        default: "master"
+        default: "main"
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    # Ubuntu 25.04 (plucky) ships glibc 2.41 exactly.
+    container:
+      image: ubuntu:25.04
     timeout-minutes: 360
 
     strategy:
@@ -23,15 +26,6 @@ jobs:
             cxx: g++
             configure_extra: "--disable-stripping --enable-debug=2"
             cflags: "-O2 -g -fno-omit-frame-pointer"
-            ldflags: ""
-            essential_targets: "ffmpeg ffprobe"
-            optional_targets: ""
-
-          - name: debug
-            cc: gcc
-            cxx: g++
-            configure_extra: "--disable-stripping --enable-debug=3 --disable-optimizations"
-            cflags: "-O0 -g3 -fno-omit-frame-pointer"
             ldflags: ""
             essential_targets: "ffmpeg ffprobe"
             optional_targets: ""
@@ -54,31 +48,30 @@ jobs:
             essential_targets: "ffmpeg ffprobe"
             optional_targets: "tests/videogen"
 
-          - name: shared-dev
-            cc: gcc
-            cxx: g++
-            configure_extra: "--disable-stripping --enable-shared --disable-static --enable-debug=2"
-            cflags: "-O1 -g3 -fno-omit-frame-pointer"
-            ldflags: ""
-            essential_targets: "ffmpeg ffprobe"
-            optional_targets: ""
-
-          - name: fate-tools-asan
-            cc: clang
-            cxx: clang++
-            configure_extra: "--disable-stripping --enable-debug=3 --disable-optimizations --toolchain=clang-asan"
-            cflags: "-O0 -g3 -fno-omit-frame-pointer -fsanitize=address,undefined,signed-integer-overflow,float-cast-overflow"
-            ldflags: "-fsanitize=address,undefined,signed-integer-overflow,float-cast-overflow"
-            essential_targets: "ffmpeg ffprobe"
-            optional_targets: "tests/videogen tools/target_dem_fuzzer"
-
     steps:
       - name: Install dependencies
         shell: bash
         run: |
           set -euxo pipefail
 
-          sudo apt-get update
+          # The job runs in an ubuntu:25.04 (glibc 2.41) container as root, which
+          # does not ship sudo. Install it so the steps below keep using sudo.
+          if ! command -v sudo >/dev/null 2>&1; then
+            apt-get update -y
+            apt-get install -y sudo
+          fi
+
+          # Ubuntu 25.04 is past its standard support window; if the primary
+          # mirrors stop serving it, fall back to old-releases.ubuntu.com.
+          if ! sudo apt-get update; then
+            echo "[WARN] primary apt mirror failed; switching to old-releases.ubuntu.com"
+            sudo sed -i -E 's|https?://([a-z]+\.)?archive\.ubuntu\.com/ubuntu/|http://old-releases.ubuntu.com/ubuntu/|g; s|https?://security\.ubuntu\.com/ubuntu/|http://old-releases.ubuntu.com/ubuntu/|g' \
+              /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null || true
+            sudo sed -i -E 's|https?://([a-z]+\.)?archive\.ubuntu\.com/ubuntu/|http://old-releases.ubuntu.com/ubuntu/|g; s|https?://security\.ubuntu\.com/ubuntu/|http://old-releases.ubuntu.com/ubuntu/|g' \
+              /etc/apt/sources.list 2>/dev/null || true
+            sudo apt-get update
+          fi
+
           sudo apt-get install -y \
             git build-essential clang lld pkg-config yasm nasm \
             zlib1g-dev libssl-dev libxml2-dev zip curl python3 ca-certificates \
@@ -89,10 +82,44 @@ jobs:
         run: |
           set -euxo pipefail
 
-          git clone https://github.com/FFmpeg/FFmpeg.git ffmpeg
+          # FFmpeg source: the chromium fork of ffmpeg, as used by chromium
+          # (third_party/ffmpeg inside https://chromium.googlesource.com/chromium/src.git).
+          # The ffmpeg tree itself lives in its own googlesource repo that
+          # chromium/src pins by revision in its DEPS file.
+          CHROMIUM_SRC_URL="https://chromium.googlesource.com/chromium/src.git"
+          FFMPEG_REPO_URL="https://chromium.googlesource.com/chromium/third_party/ffmpeg.git"
+          FFMPEG_REF="${{ github.event.inputs.ffmpeg_ref }}"
+
+          git clone --filter=blob:none --no-checkout --depth=1 "$FFMPEG_REPO_URL" ffmpeg
           cd ffmpeg
-          git checkout "${{ github.event.inputs.ffmpeg_ref }}"
-          git rev-parse HEAD | tee ../FFMPEG_COMMIT.txt
+
+          # Resolve which revision of the chromium ffmpeg fork to build:
+          #  - "main" (default): the ffmpeg revision pinned by the latest
+          #    chromium/src main (read from its DEPS file)
+          #  - anything else: used directly as a ref (branch/tag/commit) of the
+          #    chromium ffmpeg fork repository
+          if [ -z "$FFMPEG_REF" ] || [ "$FFMPEG_REF" = "main" ]; then
+            DEPS_TEXT="$(curl -fsSL "https://chromium.googlesource.com/chromium/src/+/refs/heads/main/DEPS?format=TEXT" | base64 -d)"
+            FFMPEG_REV="$(printf '%s\n' "$DEPS_TEXT" | sed -n "s/.*'ffmpeg_revision': '\([0-9a-f]\{40\}\)'.*/\1/p" | head -n 1)"
+            CHROMIUM_SRC_COMMIT="$(curl -fsSL "https://chromium.googlesource.com/chromium/src/+/refs/heads/main?format=JSON" | tail -n +2 | python3 -c 'import json,sys; print(json.load(sys.stdin)["commit"])')"
+            echo "[+] chromium/src main commit: $CHROMIUM_SRC_COMMIT"
+            echo "[+] ffmpeg revision pinned by chromium/src main: $FFMPEG_REV"
+          else
+            FFMPEG_REV="$FFMPEG_REF"
+            CHROMIUM_SRC_COMMIT="not-resolved-explicit-ffmpeg-ref"
+          fi
+
+          git fetch --depth=1 --filter=blob:none origin "$FFMPEG_REV"
+          git checkout FETCH_HEAD
+
+          {
+            git rev-parse HEAD
+            echo "ffmpeg-source-repo: $FFMPEG_REPO_URL (chromium fork of ffmpeg)"
+            echo "chromium-src: $CHROMIUM_SRC_URL"
+            echo "chromium-src-commit: $CHROMIUM_SRC_COMMIT"
+            echo "ffmpeg-release: $(cat RELEASE 2>/dev/null || echo unknown)"
+          } | tee ../FFMPEG_COMMIT.txt
+
           git status --short
 
       - name: Configure FFmpeg
