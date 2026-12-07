@@ -7,6 +7,10 @@ on:
         description: "FFmpeg ref: 'main' = revision pinned by chromium/src main DEPS; or any chromium ffmpeg fork ref (branch/tag/commit)"
         required: false
         default: "main"
+      ffmpeg_brand:
+        description: "Chromium ffmpeg brand configuration: Chrome (shipped browser, incl. aac/h264) or Chromium (OSS chromium CI builds)"
+        required: false
+        default: "Chrome"
 
 jobs:
   build:
@@ -22,8 +26,8 @@ jobs:
       matrix:
         include:
           - name: release
-            cc: gcc
-            cxx: g++
+            cc: clang
+            cxx: clang++
             configure_extra: "--disable-stripping --enable-debug=2"
             cflags: "-O2 -g -fno-omit-frame-pointer"
             ldflags: ""
@@ -150,7 +154,7 @@ jobs:
 
           git status --short
 
-      - name: Configure FFmpeg
+      - name: Configure FFmpeg (chromium build configuration)
         shell: bash
         working-directory: ffmpeg
         env:
@@ -159,17 +163,89 @@ jobs:
           CONFIGURE_EXTRA: ${{ matrix.configure_extra }}
           CFLAGS_EXTRA: ${{ matrix.cflags }}
           LDFLAGS_EXTRA: ${{ matrix.ldflags }}
+          FFMPEG_BRAND: ${{ github.event.inputs.ffmpeg_brand || 'Chrome' }}
         run: |
           set -euxo pipefail
 
+          case "$FFMPEG_BRAND" in
+            Chrome|Chromium) ;;
+            *) echo "[ERROR] invalid ffmpeg_brand '$FFMPEG_BRAND' (must be Chrome or Chromium)"; exit 1 ;;
+          esac
+
           mkdir -p "../out/${{ matrix.name }}"
 
+          # ------------------------------------------------------------------
+          # Reproduce the EXACT ffmpeg build configuration chromium ships.
+          #
+          # The chromium fork carries chromium's pregenerated configs in
+          # chromium/config/<brand>/linux/x64, and each config.h embeds the exact
+          # configure command line chromium used to generate it. That command
+          # line is replayed VERBATIM, so the enabled component set (libraries,
+          # demuxers, parsers, decoders, protocols, ... - i.e. the attack surface
+          # PoCs are tested against) is identical to chromium's shipped build.
+          # ------------------------------------------------------------------
+          BRAND_DIR="chromium/config/${FFMPEG_BRAND}/linux/x64"
+          CFG_LINE="$(grep -m1 'FFMPEG_CONFIGURATION' "$BRAND_DIR/config.h")"
+          CFG_STR="$(printf '%s' "$CFG_LINE" |
+            sed -e 's/^\/\* #define FFMPEG_CONFIGURATION "//' \
+                -e 's/" -- elide long configuration string from binary \*\/$//' |
+            sed 's/\\"/"/g')"
+          eval "CHROMIUM_ARGS=( $CFG_STR )"
+
+          REPLAY_ARGS=()
+          SKIPPED=()
+          i=0
+          while [ "$i" -lt "${#CHROMIUM_ARGS[@]}" ]; do
+            arg="${CHROMIUM_ARGS[$i]}"
+            case "$arg" in
+              --optflags)
+                # replaced by the variant's --extra-cflags (same -O level)
+                SKIPPED+=("${arg} ${CHROMIUM_ARGS[$((i+1))]}")
+                i=$((i+2)); continue ;;
+              --enable-lto|--optflags=*)
+                # autotools full-LTO is not what Chrome uses (ThinLTO) and hurts
+                # research debuggability; LTO does not change the component set
+                SKIPPED+=("$arg")
+                i=$((i+1)); continue ;;
+            esac
+            REPLAY_ARGS+=("$arg")
+            i=$((i+1))
+          done
+
+          echo "[+] chromium configure flags replayed verbatim (${FFMPEG_BRAND}/linux/x64):"
+          printf '  %q' "${REPLAY_ARGS[@]}"; printf '\n'
+          echo "[+] intentionally replaced by variant flags: ${SKIPPED[*]:-none}"
+
+          # Variant flags of this workflow's matrix (debug level / sanitizers).
           read -r -a CFG_ARGS <<< "$CONFIGURE_EXTRA"
+
+          # Harness flags: the CLI programs used to drive PoC replay plus the
+          # minimum they require. These do NOT alter the demux/parse/decode
+          # component set chromium ships:
+          #   ffmpeg / ffprobe                  - CLI drivers
+          #   avfilter                           - hard dependency of the ffmpeg CLI
+          #   swresample + aresample filter     - post-decode sample format conversion
+          #   file protocol                      - local file IO (chromium feeds bytes
+          #                                          through custom IO instead)
+          #   null muxer + wrapped_avframe /
+          #     pcm_s16le encoders               - "decode to null" output path
+          HARNESS_ARGS=(
+            --enable-avfilter
+            --enable-swresample
+            --enable-filter=aresample
+            --enable-ffmpeg
+            --enable-ffprobe
+            --enable-protocol=file
+            --enable-muxer=null
+            --enable-encoder=wrapped_avframe,pcm_s16le
+          )
 
           CMD=(
             ./configure
             --prefix="$PWD/../out/${{ matrix.name }}"
+            "${REPLAY_ARGS[@]}"
             "${CFG_ARGS[@]}"
+            "${HARNESS_ARGS[@]}"
             --extra-cflags="$CFLAGS_EXTRA"
           )
 
@@ -182,6 +258,67 @@ jobs:
           printf '\n'
 
           "${CMD[@]}"
+
+      - name: Verify chromium config parity
+        shell: bash
+        working-directory: ffmpeg
+        env:
+          FFMPEG_BRAND: ${{ github.event.inputs.ffmpeg_brand || 'Chrome' }}
+        run: |
+          set -euo pipefail
+
+          BRAND_DIR="chromium/config/${FFMPEG_BRAND}/linux/x64"
+
+          # Harness-only whitelist: CLI programs + what they hard-require +
+          # the null output path used to replay PoC decodes. All of these sit
+          # AFTER demux/parse/decode in the pipeline and cannot change which
+          # demuxers/parsers/decoders chromium ships.
+          WHITELIST_CONFIG='^(CONFIG_FFMPEG|CONFIG_FFPROBE|CONFIG_AVFILTER|CONFIG_FILTERS|CONFIG_SWRESAMPLE|CONFIG_ARESAMPLE_FILTER|CONFIG_MUXERS|CONFIG_ENCODERS|CONFIG_FRAME_THREAD_ENCODER|CONFIG_NULL_MUXER|CONFIG_PROTOCOLS|CONFIG_FILE_PROTOCOL|CONFIG_WRAPPED_AVFRAME_ENCODER|CONFIG_PCM_S16LE_ENCODER|CONFIG_(AFORMAT|ANULL|ATRIM|CROP|FORMAT|HFLIP|NULL|ROTATE|TRANSPOSE|TRIM|VFLIP)_FILTER|CONFIG_(DECODE_FILTER_AUDIO|DECODE_FILTER_VIDEO|FILTER_AUDIO|TRANSCODE|RESAMPLE_AUDIO|TRANSCODE_AAC)_EXAMPLE)$'
+          # Build-environment bookkeeping macros that have no effect on the
+          # enabled component set (host headers/tools detection differences).
+          WHITELIST_HAVE='^HAVE_(X86ASM|.*_EXTERNAL|INLINE_ASM_DIRECT_SYMBOL_REFS|INLINE_ASM|SYMVER(_ASM_LABEL)?|VALGRIND_(MEMCHECK|VALGRIND)_H|XMLLINT|PRCTL|SYSCTL|MM_EMPTY|FAST_[A-Z0-9_]+|[A-Z0-9_]+_INLINE)$'
+
+          grep -hE '^#define (CONFIG|HAVE)_[A-Z0-9_]+ [01]$' config.h config_components.h 2>/dev/null | awk '{print $2" "$3}' | sort -u > /tmp/cfg.ours
+          grep -hE '^#define (CONFIG|HAVE)_[A-Z0-9_]+ [01]$' "$BRAND_DIR/config.h" "$BRAND_DIR/config_components.h" 2>/dev/null | awk '{print $2" "$3}' | sort -u > /tmp/cfg.chromium
+
+          awk '
+            FNR==1 && NR!=FNR { f2=1 }
+            !f2 { ours[$1]=$2; next }
+            { seen[$1]=1
+              if (!($1 in ours)) print "ONLY_IN_CHROMIUM", $1, $2
+              else if (ours[$1] != $2) print "VALUE_DIFF", $1, ours[$1], $2 }
+            END { for (n in ours) if (!(n in seen)) print "ONLY_IN_OURS", n, ours[n] }
+          ' /tmp/cfg.ours /tmp/cfg.chromium > /tmp/cfg.diff || true
+
+          echo "=== config differences vs chromium shipped config (${FFMPEG_BRAND}/linux/x64) ==="
+          if [ -s /tmp/cfg.diff ]; then cat /tmp/cfg.diff; else echo "<none: bit-identical>"; fi
+          echo
+
+          FAIL=0
+          while IFS=' ' read -r kind name rest; do
+            [ -z "${name:-}" ] && continue
+            if echo "$name" | grep -qE "$WHITELIST_CONFIG" || echo "$name" | grep -qE "$WHITELIST_HAVE"; then
+              echo "[OK-harness/build-env] $kind $name $rest"
+            else
+              echo "[PARITY-FAIL] $kind $name $rest"
+              FAIL=1
+            fi
+          done < /tmp/cfg.diff
+
+          {
+            echo "chromium brand: ${FFMPEG_BRAND}"
+            echo "chromium config dir: third_party/ffmpeg/${BRAND_DIR}"
+            echo "parity: $(if [ "$FAIL" = "0" ]; then echo 'component set identical to chromium shipped config (harness/env whitelist only)'; else echo 'DEVIATION'; fi)"
+            echo
+            echo "chromium's original configure line:"
+            grep -m1 'FFMPEG_CONFIGURATION' "$BRAND_DIR/config.h"
+          } > ../CHROMIUM_CONFIG_INFO.txt
+
+          if [ "$FAIL" = "1" ]; then
+            echo "[ERROR] configuration deviates from chromium's shipped config beyond the harness whitelist"
+            exit 1
+          fi
+          echo "[OK] Component configuration is identical to chromium's shipped ${FFMPEG_BRAND}/linux/x64 ffmpeg config"
 
       - name: Build essential targets
         shell: bash
@@ -249,6 +386,8 @@ jobs:
 
       - name: Collect build files safely
         shell: bash
+        env:
+          FFMPEG_BRAND: ${{ github.event.inputs.ffmpeg_brand || 'Chrome' }}
         run: |
           set -euxo pipefail
 
@@ -308,11 +447,13 @@ jobs:
           done
 
           copy_if_exists "ffmpeg/config.h" "$PKG/build-info/"
+          copy_if_exists "ffmpeg/config_components.h" "$PKG/build-info/"
           copy_if_exists "ffmpeg/config.log" "$PKG/build-info/"
           copy_if_exists "ffmpeg/ffbuild/config.log" "$PKG/build-info/"
           copy_if_exists "ffmpeg/ffbuild/config.mak" "$PKG/build-info/"
           copy_if_exists "ffmpeg/ffbuild/config.sh" "$PKG/build-info/"
           copy_if_exists "FFMPEG_COMMIT.txt" "$PKG/build-info/"
+          copy_if_exists "CHROMIUM_CONFIG_INFO.txt" "$PKG/build-info/"
 
           for src in \
             ffmpeg/libavformat/http.c \
@@ -346,17 +487,29 @@ jobs:
           Build: ${{ matrix.name }}
           Commit: $(cat FFMPEG_COMMIT.txt 2>/dev/null || echo unknown)
 
+          Source: chromium fork of ffmpeg (third_party/ffmpeg of chromium/src),
+          revision pinned by chromium/src main DEPS (see build-info/).
+          Configuration: identical to chromium's shipped
+          ${FFMPEG_BRAND}/linux/x64 ffmpeg build configuration
+          (see build-info/CHROMIUM_CONFIG_INFO.txt for the parity proof),
+          plus a CLI harness (ffmpeg/ffprobe, file protocol, null output)
+          that does not alter the demux/parse/decode component set.
+
           Usage:
             cd ${{ matrix.name }}
             source ./RUN_ENV.sh
             ./bin/ffmpeg -version
             ./bin/ffprobe -version
 
+          PoC replay:
+            ./bin/ffprobe -v trace poc.mp4
+            ./bin/ffprobe -show_frames -show_packets poc.mp4
+            ./bin/ffmpeg -v trace -i poc.mp4 -f null -
+
           Common tests:
             ./bin/ffprobe -v trace poc.oma
             ./bin/ffprobe -v trace matroska_nan.mkv
             ./bin/ffprobe -v error cmov_oom.mp4
-            ./bin/videogen /tmp/out.yuv 65536 65536
           EOF
 
           echo "[+] Packaged files:"
