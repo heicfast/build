@@ -90,7 +90,20 @@ jobs:
           FFMPEG_REPO_URL="https://chromium.googlesource.com/chromium/third_party/ffmpeg.git"
           FFMPEG_REF="${{ github.event.inputs.ffmpeg_ref }}"
 
-          git clone --filter=blob:none --no-checkout --depth=1 "$FFMPEG_REPO_URL" ffmpeg
+          # googlesource occasionally answers 503 to individual requests;
+          # retry a few times before giving up.
+          git_clone_ok=0
+          for attempt in 1 2 3 4 5; do
+            rm -rf ffmpeg
+            if git clone --filter=blob:none --no-checkout --depth=1 "$FFMPEG_REPO_URL" ffmpeg; then
+              git_clone_ok=1
+              break
+            fi
+            echo "[WARN] git clone attempt $attempt failed; retrying in 15s"
+            sleep 15
+          done
+          [ "$git_clone_ok" -eq 1 ] || { echo "[ERROR] git clone failed after retries"; exit 1; }
+
           cd ffmpeg
 
           # Resolve which revision of the chromium ffmpeg fork to build:
@@ -99,17 +112,32 @@ jobs:
           #  - anything else: used directly as a ref (branch/tag/commit) of the
           #    chromium ffmpeg fork repository
           if [ -z "$FFMPEG_REF" ] || [ "$FFMPEG_REF" = "main" ]; then
-            DEPS_TEXT="$(curl -fsSL "https://chromium.googlesource.com/chromium/src/+/refs/heads/main/DEPS?format=TEXT" | base64 -d)"
+            DEPS_TEXT="$(curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 \
+              "https://chromium.googlesource.com/chromium/src/+/refs/heads/main/DEPS?format=TEXT" | base64 -d)"
             FFMPEG_REV="$(printf '%s\n' "$DEPS_TEXT" | sed -n "s/.*'ffmpeg_revision': '\([0-9a-f]\{40\}\)'.*/\1/p" | head -n 1)"
-            CHROMIUM_SRC_COMMIT="$(curl -fsSL "https://chromium.googlesource.com/chromium/src/+/refs/heads/main?format=JSON" | tail -n +2 | python3 -c 'import json,sys; print(json.load(sys.stdin)["commit"])')"
-            echo "[+] chromium/src main commit: $CHROMIUM_SRC_COMMIT"
+            CHROMIUM_SRC_COMMIT="$(curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 \
+              "https://chromium.googlesource.com/chromium/src/+/refs/heads/main?format=JSON" | tail -n +2 | \
+              python3 -c 'import json,sys; print(json.load(sys.stdin)["commit"])' 2>/dev/null || true)"
+            echo "[+] chromium/src main commit: ${CHROMIUM_SRC_COMMIT:-unknown}"
             echo "[+] ffmpeg revision pinned by chromium/src main: $FFMPEG_REV"
           else
             FFMPEG_REV="$FFMPEG_REF"
             CHROMIUM_SRC_COMMIT="not-resolved-explicit-ffmpeg-ref"
           fi
 
-          git fetch --depth=1 --filter=blob:none origin "$FFMPEG_REV"
+          # Full (unfiltered) shallow fetch of the chosen revision: one packfile
+          # with all blobs, so the checkout below needs no further network I/O.
+          git_fetch_ok=0
+          for attempt in 1 2 3 4 5; do
+            if git fetch --depth=1 origin "$FFMPEG_REV"; then
+              git_fetch_ok=1
+              break
+            fi
+            echo "[WARN] git fetch attempt $attempt failed; retrying in 15s"
+            sleep 15
+          done
+          [ "$git_fetch_ok" -eq 1 ] || { echo "[ERROR] git fetch of ffmpeg rev $FFMPEG_REV failed after retries"; exit 1; }
+
           git checkout FETCH_HEAD
 
           {
