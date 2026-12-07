@@ -227,6 +227,11 @@ jobs:
           #   swresample + aresample filter     - post-decode sample format conversion
           #   file protocol                      - local file IO (chromium feeds bytes
           #                                          through custom IO instead)
+          #   pipe protocol                      - non-seekable stdin replay: gives the
+          #     same seekable=0 AVIO semantics as Chrome's streaming path
+          #     (MultiBufferDataSource), which CENC/senc-class PoCs target.
+          #     Implemented in the same file.o as the file protocol - zero
+          #     additional object files or code.
           #   null muxer + wrapped_avframe /
           #     pcm_s16le encoders               - "decode to null" output path
           HARNESS_ARGS=(
@@ -235,7 +240,7 @@ jobs:
             --enable-filter=aresample
             --enable-ffmpeg
             --enable-ffprobe
-            --enable-protocol=file
+            --enable-protocol=file,pipe
             --enable-muxer=null
             --enable-encoder=wrapped_avframe,pcm_s16le
           )
@@ -273,7 +278,7 @@ jobs:
           # the null output path used to replay PoC decodes. All of these sit
           # AFTER demux/parse/decode in the pipeline and cannot change which
           # demuxers/parsers/decoders chromium ships.
-          WHITELIST_CONFIG='^(CONFIG_FFMPEG|CONFIG_FFPROBE|CONFIG_AVFILTER|CONFIG_FILTERS|CONFIG_SWRESAMPLE|CONFIG_ARESAMPLE_FILTER|CONFIG_MUXERS|CONFIG_ENCODERS|CONFIG_FRAME_THREAD_ENCODER|CONFIG_NULL_MUXER|CONFIG_PROTOCOLS|CONFIG_FILE_PROTOCOL|CONFIG_WRAPPED_AVFRAME_ENCODER|CONFIG_PCM_S16LE_ENCODER|CONFIG_(AFORMAT|ANULL|ATRIM|CROP|FORMAT|HFLIP|NULL|ROTATE|TRANSPOSE|TRIM|VFLIP)_FILTER|CONFIG_(DECODE_FILTER_AUDIO|DECODE_FILTER_VIDEO|FILTER_AUDIO|TRANSCODE|RESAMPLE_AUDIO|TRANSCODE_AAC)_EXAMPLE)$'
+          WHITELIST_CONFIG='^(CONFIG_FFMPEG|CONFIG_FFPROBE|CONFIG_AVFILTER|CONFIG_FILTERS|CONFIG_SWRESAMPLE|CONFIG_ARESAMPLE_FILTER|CONFIG_MUXERS|CONFIG_ENCODERS|CONFIG_FRAME_THREAD_ENCODER|CONFIG_NULL_MUXER|CONFIG_PROTOCOLS|CONFIG_(FILE|PIPE)_PROTOCOL|CONFIG_WRAPPED_AVFRAME_ENCODER|CONFIG_PCM_S16LE_ENCODER|CONFIG_(AFORMAT|ANULL|ATRIM|CROP|FORMAT|HFLIP|NULL|ROTATE|TRANSPOSE|TRIM|VFLIP)_FILTER|CONFIG_(DECODE_FILTER_AUDIO|DECODE_FILTER_VIDEO|FILTER_AUDIO|TRANSCODE|RESAMPLE_AUDIO|TRANSCODE_AAC)_EXAMPLE)$'
           # Build-environment bookkeeping macros that have no effect on the
           # enabled component set (host headers/tools detection differences).
           WHITELIST_HAVE='^HAVE_(X86ASM|.*_EXTERNAL|INLINE_ASM_DIRECT_SYMBOL_REFS|INLINE_ASM|SYMVER(_ASM_LABEL)?|VALGRIND_(MEMCHECK|VALGRIND)_H|XMLLINT|PRCTL|SYSCTL|MM_EMPTY|RSYNC_CONTIMEOUT|FAST_[A-Z0-9_]+|[A-Z0-9_]+_INLINE)$'
@@ -501,10 +506,28 @@ jobs:
             ./bin/ffmpeg -version
             ./bin/ffprobe -version
 
-          PoC replay:
+          PoC replay (seekable, local file):
             ./bin/ffprobe -v trace poc.mp4
             ./bin/ffprobe -show_frames -show_packets poc.mp4
             ./bin/ffmpeg -v trace -i poc.mp4 -f null -
+
+          PoC replay (non-seekable, seekable=0 AVIO - mirrors Chrome's
+          streaming path via MultiBufferDataSource, which CENC/senc-class
+          PoCs target; moov must precede mdat):
+            cat poc.mp4 | ./bin/ffmpeg -v trace -i pipe:0 -f null -
+            cat poc.mp4 | ./bin/ffprobe -v trace -show_packets pipe:0
+
+          Static-analysis pairing:
+            Source mirror of this exact ffmpeg fork/revision:
+              https://github.com/heicfast/ffmpeg_chr
+            The revision these binaries were built from is recorded in
+            build-info/FFMPEG_COMMIT.txt; the component set compiled in
+            (what ships in chromium) is in build-info/config.h and
+            build-info/config_components.h.
+
+          Final confirmation of a finding should always be done on a full
+          chromium asan build (is_asan=true); these runtimes exist for
+          fast PoC triage with chromium's exact ffmpeg configuration.
 
           Common tests:
             ./bin/ffprobe -v trace poc.oma
